@@ -111,6 +111,7 @@ The service only returns ids and names (skills, tools). Texts and number formatt
 bun install
 bun run build   # status/main.js (browser) + service/main.js (Node), via openchamber-guest-bundle
 bun run check   # openchamber-guest-check
+bun run test    # node --test "service/*.test.ts"
 ```
 
 <details>

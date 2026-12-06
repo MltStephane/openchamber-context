@@ -1,6 +1,7 @@
 import { bufferTokens } from './compaction.ts';
 import type { CompactionRule } from './compaction.ts';
 import { contextLimit } from './limits.ts';
+import { compactionWindow } from './model-limits.ts';
 
 export type Source = 'opencode' | 'claude-code';
 
@@ -24,7 +25,11 @@ export type SessionUsage = {
   model: string | null;
   /** Window size from the source's model catalog, when it has one. */
   catalogLimit: number | null;
+  /** What a request may fill of that window, when the source caps it below the window. */
+  inputLimit: number | null;
   turns: Turn[];
+  /** A compaction finished after the last counted call: `turns` still ends on the size from before it. */
+  compactedSinceLastTurn: boolean;
   firstUserMessageChars: number;
   toolCalls: ToolCall[];
   messageChars: Record<MessageKind, number>;
@@ -58,11 +63,14 @@ export type ContextReport =
       source: Source;
       model: string | null;
       limit: number;
+      /** No source gave the window: `limit` is what the model id tells, or the default. */
+      limitEstimated: boolean;
       total: number;
       output: number;
       cacheRead: number;
       categories: Category[];
       history: number[];
+      /** `buffer` is what the conversation cannot fill before compaction: the window left above `threshold`. */
       compaction: { threshold: number; buffer: number; growth: number | null };
       cache: { lastTurnAt: number | null; ttlMs: number; ttlKnown: boolean };
       compactionEstimated: boolean;
@@ -71,6 +79,7 @@ export type ContextReport =
       subagents: Subagent[];
     }
   | { status: 'no-turn'; source: Source }
+  | { status: 'compacted'; source: Source }
   | { status: 'not-found'; reason: NotFoundReason };
 
 const CHARS_PER_TOKEN = 4;
@@ -94,6 +103,9 @@ export const estimateTokens = (chars: number) => Math.ceil(chars / CHARS_PER_TOK
 type Entry = { label: string; translate?: true; chars: number; calls?: number };
 
 export function buildReport(usage: SessionUsage, promptParts: PromptPart[], subagents: Subagent[], requestedModel: string | null): ContextReport {
+  if (usage.compactedSinceLastTurn) {
+    return { status: 'compacted', source: usage.source };
+  }
   const [first] = usage.turns;
   const last = usage.turns.at(-1);
   if (!first || !last) {
@@ -101,7 +113,7 @@ export function buildReport(usage: SessionUsage, promptParts: PromptPart[], suba
   }
 
   const model = usage.model ?? requestedModel;
-  const limit = contextLimit(model, usage.catalogLimit);
+  const { tokens: limit, estimated: limitEstimated } = contextLimit(model, usage.catalogLimit);
   const total = last.context;
   const used = usedNames(usage.toolCalls);
   // The first call carries the whole system prompt and the first message, nothing else.
@@ -145,8 +157,8 @@ export function buildReport(usage: SessionUsage, promptParts: PromptPart[], suba
     .sort((a, b) => b.tokens - a.tokens)
     .slice(0, TOP_CONTRIBUTORS);
 
-  const buffer = bufferTokens(usage.compaction, limit);
-  const threshold = limit - buffer;
+  const window = compactionWindow({ context: limit, input: usage.inputLimit }) ?? limit;
+  const threshold = window - bufferTokens(usage.compaction, window);
   const growth = averageGrowth(usage.turns);
 
   return {
@@ -154,6 +166,7 @@ export function buildReport(usage: SessionUsage, promptParts: PromptPart[], suba
     source: usage.source,
     model,
     limit,
+    limitEstimated,
     total,
     output: last.output,
     cacheRead: last.cacheRead,
@@ -166,7 +179,7 @@ export function buildReport(usage: SessionUsage, promptParts: PromptPart[], suba
       { id: 'free', tokens: Math.max(0, limit - total) },
     ],
     history: usage.turns.slice(-HISTORY_POINTS).map((turn) => turn.context),
-    compaction: { threshold, buffer, growth },
+    compaction: { threshold, buffer: limit - threshold, growth },
     cache: { lastTurnAt: usage.lastTurnAt, ttlMs: usage.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS, ttlKnown: usage.cacheTtlMs !== null },
     compactionEstimated: usage.source === 'claude-code',
     contributors,

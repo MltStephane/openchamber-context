@@ -118,7 +118,12 @@ function drawHeader(report: Report, percent: number, tone: string, shown: Catego
 
   const top = el('div', 'cx-head-top');
   const figures = el('div', 'cx-figures');
-  figures.append(el('span', 'cx-percent', formatPercent(percent)), el('span', 'cx-usage', m.tokensOf(formatTokens(report.total), formatTokens(report.limit))));
+  const usage = el('span', 'cx-usage', m.tokensOf(formatTokens(report.total), formatTokens(report.limit)));
+  if (report.limitEstimated) {
+    usage.textContent += ` ${m.compaction.estimated}`;
+    usage.title = m.limitEstimated;
+  }
+  figures.append(el('span', 'cx-percent', formatPercent(percent)), usage);
   top.append(figures);
   if (report.model) top.append(modelChip(report));
   header.append(top);

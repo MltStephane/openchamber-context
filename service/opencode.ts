@@ -1,17 +1,17 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import type { MessageKind, SessionUsage, ToolCall, Turn } from './breakdown.ts';
 import { CLAUDE_AGENT_PROVIDER, claudeAgentWindow } from './claude-agent.ts';
 import { openCodeCompaction } from './compaction.ts';
+import { catalogLimit, runtimeLimit } from './model-limits.ts';
+import type { ModelLimit } from './model-limits.ts';
 
 export const DATABASE_PATH = join(homedir(), '.local/share/opencode/opencode.db');
-const MODELS_CATALOG_PATH = join(homedir(), '.cache/opencode/models.json');
 
 type Database = import('node:sqlite').DatabaseSync;
 type MessageTokens = { input?: number; output?: number; cache?: { read?: number; write?: number } };
-type ModelsCatalog = Record<string, { models?: Record<string, { limit?: { context?: number } }> }>;
 type Content = { type?: string; text?: string; name?: string; state?: { input?: Record<string, unknown>; content?: Content[]; output?: string } };
 type MessageData = {
   time?: { created?: number; completed?: number };
@@ -44,13 +44,14 @@ export async function readOpenCodeSession(sessionId: string): Promise<SessionUsa
   const db = await openDatabase();
   if (!db) return null;
   try {
-    return readCurrent(db, sessionId) ?? readLegacy(db, sessionId);
+    // Awaited here: the limits are read from the database, which closes below.
+    return (await readCurrent(db, sessionId)) ?? (await readLegacy(db, sessionId));
   } finally {
     db.close();
   }
 }
 
-function readCurrent(db: Database, sessionId: string): SessionUsage | null {
+async function readCurrent(db: Database, sessionId: string): Promise<SessionUsage | null> {
   const rows = db
     .prepare('SELECT type, data FROM session_message WHERE session_id = ? ORDER BY seq')
     .all(sessionId) as { type: string; data: string }[];
@@ -61,6 +62,7 @@ function readCurrent(db: Database, sessionId: string): SessionUsage | null {
   let messageChars = emptyMessageChars();
   let firstUserMessageChars: number | null = null;
   let last: MessageData | null = null;
+  let compactedSinceLastTurn = false;
 
   for (const row of rows) {
     const data = JSON.parse(row.data) as MessageData;
@@ -69,6 +71,7 @@ function readCurrent(db: Database, sessionId: string): SessionUsage | null {
       toolCalls = [];
       messageChars = emptyMessageChars();
       messageChars.text += data.summary?.length ?? 0;
+      compactedSinceLastTurn = true;
       continue;
     }
     if (row.type === 'user') {
@@ -98,27 +101,30 @@ function readCurrent(db: Database, sessionId: string): SessionUsage | null {
     if (turn.context === 0) continue;
     turns.push(turn);
     last = data;
+    compactedSinceLastTurn = false;
   }
 
   const providerID = last?.model?.providerID ?? null;
   const modelID = last?.model?.id ?? null;
+  const directory = sessionDirectory(db, sessionId);
   return {
     source: 'opencode',
     model: modelID ? `${providerID}/${modelID}` : null,
-    catalogLimit: catalogLimit(db, providerID, modelID),
+    ...(await usageLimits(db, providerID, modelID, directory)),
     turns,
+    compactedSinceLastTurn,
     firstUserMessageChars: firstUserMessageChars ?? 0,
     toolCalls,
     messageChars,
     lastTurnAt: last?.time?.completed ?? last?.time?.created ?? null,
     cacheTtlMs: null,
-    compaction: openCodeCompaction(sessionDirectory(db, sessionId)),
+    compaction: openCodeCompaction(directory),
   };
 }
 
 type LegacyRow = { id: string; role: string | null; tokens: string | null; modelID: string | null; providerID: string | null; completed: number | null };
 
-function readLegacy(db: Database, sessionId: string): SessionUsage | null {
+async function readLegacy(db: Database, sessionId: string): Promise<SessionUsage | null> {
   const rows = db
     .prepare(
       `SELECT id,
@@ -179,17 +185,19 @@ function readLegacy(db: Database, sessionId: string): SessionUsage | null {
     else messageChars[row.role === 'user' ? 'user' : 'text'] += row.chars;
   }
 
+  const directory = sessionDirectory(db, sessionId);
   return {
     source: 'opencode',
     model: last?.modelID ? `${last.providerID}/${last.modelID}` : null,
-    catalogLimit: last ? catalogLimit(db, last.providerID, last.modelID) : null,
+    ...(await usageLimits(db, last?.providerID ?? null, last?.modelID ?? null, directory)),
     turns,
+    compactedSinceLastTurn: false,
     firstUserMessageChars,
     toolCalls,
     messageChars,
     lastTurnAt: last?.completed ?? null,
     cacheTtlMs: null,
-    compaction: openCodeCompaction(sessionDirectory(db, sessionId)),
+    compaction: openCodeCompaction(directory),
   };
 }
 
@@ -218,17 +226,22 @@ function toTurn(tokens: MessageTokens): Turn {
   };
 }
 
-// The service stops after ten quiet minutes, so a catalog read once stays fresh enough.
-let catalog: ModelsCatalog | null = null;
+/**
+ * The model's limits from the first source that knows it: the Claude provider's own catalog, the
+ * running server, then the models.dev cache.
+ */
+async function usageLimits(
+  db: Database,
+  providerID: string | null,
+  modelID: string | null,
+  directory: string | null,
+): Promise<Pick<SessionUsage, 'catalogLimit' | 'inputLimit'>> {
+  const limit = await modelLimit(db, providerID, modelID, directory);
+  return { catalogLimit: limit?.context ?? limit?.input ?? null, inputLimit: limit?.input ?? null };
+}
 
-/** The window OpenCode's models.dev cache, or the Claude provider's own catalog, gives for this model. */
-function catalogLimit(db: Database, providerID: string | null, modelID: string | null): number | null {
+async function modelLimit(db: Database, providerID: string | null, modelID: string | null, directory: string | null): Promise<ModelLimit | null> {
   if (!providerID || !modelID) return null;
-  if (providerID === CLAUDE_AGENT_PROVIDER) return claudeAgentWindow(db, modelID);
-  try {
-    catalog ??= JSON.parse(readFileSync(MODELS_CATALOG_PATH, 'utf8')) as ModelsCatalog;
-  } catch {
-    return null;
-  }
-  return catalog[providerID]?.models?.[modelID]?.limit?.context ?? null;
+  if (providerID === CLAUDE_AGENT_PROVIDER) return { context: claudeAgentWindow(db, modelID), input: null };
+  return (await runtimeLimit(providerID, modelID, directory)) ?? catalogLimit(providerID, modelID);
 }
