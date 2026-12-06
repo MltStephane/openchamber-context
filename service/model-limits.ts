@@ -20,6 +20,8 @@ const SERVICE_USER = 'opencode';
 const REQUEST_TIMEOUT_MS = 2000;
 /** The page refreshes after every turn; the model list does not change that often. */
 const MODELS_TTL_MS = 60_000;
+/** One report reads the limits once per subagent: a server that just failed is not asked again within it. */
+const FAILURE_TTL_MS = 10_000;
 
 const DEFAULT_ACCESS: RuntimeAccess = { servicePath: SERVICE_PATH, fetch: (...args) => fetch(...args), now: Date.now };
 
@@ -51,6 +53,7 @@ export function findModelLimit(response: unknown, providerID: string, modelID: s
 }
 
 const runtimeModels = new Map<string, { readAt: number; response: unknown }>();
+const runtimeFailures = new Map<string, { failedAt: number; error: unknown }>();
 
 /**
  * The limits the running OpenCode server applies to a model: unlike the models.dev cache, they
@@ -73,7 +76,21 @@ async function readRuntimeModels(directory: string | null, access: RuntimeAccess
   const key = directory ?? '';
   const cached = runtimeModels.get(key);
   if (cached && access.now() - cached.readAt < MODELS_TTL_MS) return cached.response;
+  const failure = runtimeFailures.get(key);
+  if (failure && access.now() - failure.failedAt < FAILURE_TTL_MS) throw failure.error;
 
+  try {
+    const response = await fetchRuntimeModels(directory, access);
+    runtimeModels.set(key, { readAt: access.now(), response });
+    runtimeFailures.delete(key);
+    return response;
+  } catch (error) {
+    runtimeFailures.set(key, { failedAt: access.now(), error });
+    throw error;
+  }
+}
+
+async function fetchRuntimeModels(directory: string | null, access: RuntimeAccess): Promise<unknown> {
   const service = JSON.parse(readFileSync(access.servicePath, 'utf8')) as ServiceInfo;
   if (typeof service.url !== 'string' || typeof service.password !== 'string') throw new Error('incomplete service file');
   const query = directory ? `?location[directory]=${encodeURIComponent(directory)}` : '';
@@ -82,9 +99,7 @@ async function readRuntimeModels(directory: string | null, access: RuntimeAccess
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   if (!answer.ok) throw new Error(`model list answered ${answer.status}`);
-  const response = (await answer.json()) as unknown;
-  runtimeModels.set(key, { readAt: access.now(), response });
-  return response;
+  return (await answer.json()) as unknown;
 }
 
 // The service stops after ten quiet minutes, so a catalog read once stays fresh enough.

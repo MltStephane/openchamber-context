@@ -40,7 +40,7 @@ A long agent session fills its window with things you never see: skills, MCP ins
 | 💤 **Loaded for nothing** | Skills, MCP servers and Code Mode namespaces present in the prompt but never called. |
 | 🤖 **Subagents** | Subagents launched by the session and the tokens they processed. |
 | 🌗 **Theme & language** | Follows OpenChamber's theme and `locale`: English and French, English for any other language. |
-| 🔒 **Read-only by design** | Only reads session files and databases; never writes to them. |
+| 🔒 **Read-only by design** | Only reads session files and databases, and asks the local OpenCode server for its model list; never writes anything. |
 
 ## Quick start
 
@@ -49,7 +49,7 @@ A long agent session fills its window with things you never see: skills, MCP ins
 
 1. Get this folder on the machine running OpenChamber.
 2. In OpenChamber, open **Settings → Extensions**, paste the absolute path of the folder, then click **Add**.
-3. **Approve the local service** the extension declares: it reads the session files. Without this approval, the tab cannot load anything.
+3. **Approve the local service** the extension declares: it reads the session files and asks the local OpenCode server, read-only, for the model limits. Without this approval, the tab cannot load anything.
 4. Open the **Contexte** tab in the sidebar.
 
 > [!TIP]
@@ -83,7 +83,7 @@ The service only returns ids and names (skills, tools). Texts and number formatt
 ### Sources (read-only)
 
 - **Claude Code** first: the Claude provider maps the OpenChamber id (`ses_…`) to the transcript `~/.claude/projects/<encoded cwd>/<id>.jsonl`, in OpenCode's `kv` table (`plugin:<hex id>:sessions/ses_…`, `claudeSessionID`), formerly in `~/.local/share/opencode-claude/sessions.json`. The cache lifetime comes from `usage.cache_creation` (5 min or 1 h), the window from the provider's catalog (`kv` key `plugin:<hex id>:models`, formerly `~/.local/share/opencode-claude/models.json`).
-- **OpenCode**: `~/.local/share/opencode/opencode.db` through `node:sqlite`. Format 2.x (`session_message`), then the older format (`message`, `part`). Window from `~/.cache/opencode/models.json`.
+- **OpenCode**: `~/.local/share/opencode/opencode.db` through `node:sqlite`. Format 2.x (`session_message`), then the older format (`message`, `part`). Window from the running OpenCode server first: the service reads its URL and password in `~/.local/state/opencode/service.json` and calls `GET /api/model` on it, read-only. Then from `~/.cache/opencode/models.json`, then from a built-in table, shown as estimated.
 - **Prompt blocks**: `instruction_state` and `instruction_blob` (skills, AGENTS.md, MCP instructions, Code Mode catalog, OpenChamber context, environment), and the agent's `.md` file.
 - **Subagents**: `session_v2.parent_id`.
 - **Compaction**: `compaction.buffer` from the `opencode.json(c)` files (global, project, `.opencode/`), 15 % and at least 16 k by default ([docs](https://opencode.ai/docs/compaction/)). Claude Code: a 33 k reserve observed in `/context`, shown as estimated.
@@ -130,6 +130,7 @@ service/opencode.ts      OpenCode database reader
 service/prompt-parts.ts  system prompt blocks
 service/subagents.ts     child sessions
 service/compaction.ts    compaction buffer from the settings
+service/model-limits.ts  model limits from the running OpenCode server, then models.json
 service/limits.ts        model window size
 service/breakdown.ts     report: categories, contributors, cache, unused items
 docs/screenshots/        README screenshots

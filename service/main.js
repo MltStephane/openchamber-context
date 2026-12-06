@@ -83,6 +83,7 @@ var MODELS_CATALOG_PATH = join2(homedir2(), ".cache/opencode/models.json");
 var SERVICE_USER = "opencode";
 var REQUEST_TIMEOUT_MS = 2000;
 var MODELS_TTL_MS = 60000;
+var FAILURE_TTL_MS = 1e4;
 var DEFAULT_ACCESS = { servicePath: SERVICE_PATH, fetch: (...args) => fetch(...args), now: Date.now };
 var positive = (value) => typeof value === "number" && value > 0 ? value : null;
 function toModelLimit(raw) {
@@ -104,6 +105,7 @@ function findModelLimit(response, providerID, modelID) {
   return toModelLimit(model?.limit);
 }
 var runtimeModels = new Map;
+var runtimeFailures = new Map;
 async function runtimeLimit(providerID, modelID, directory, access = DEFAULT_ACCESS) {
   try {
     return findModelLimit(await readRuntimeModels(directory, access), providerID, modelID);
@@ -116,6 +118,20 @@ async function readRuntimeModels(directory, access) {
   const cached = runtimeModels.get(key);
   if (cached && access.now() - cached.readAt < MODELS_TTL_MS)
     return cached.response;
+  const failure = runtimeFailures.get(key);
+  if (failure && access.now() - failure.failedAt < FAILURE_TTL_MS)
+    throw failure.error;
+  try {
+    const response = await fetchRuntimeModels(directory, access);
+    runtimeModels.set(key, { readAt: access.now(), response });
+    runtimeFailures.delete(key);
+    return response;
+  } catch (error) {
+    runtimeFailures.set(key, { failedAt: access.now(), error });
+    throw error;
+  }
+}
+async function fetchRuntimeModels(directory, access) {
   const service = JSON.parse(readFileSync2(access.servicePath, "utf8"));
   if (typeof service.url !== "string" || typeof service.password !== "string")
     throw new Error("incomplete service file");
@@ -126,9 +142,7 @@ async function readRuntimeModels(directory, access) {
   });
   if (!answer.ok)
     throw new Error(`model list answered ${answer.status}`);
-  const response = await answer.json();
-  runtimeModels.set(key, { readAt: access.now(), response });
-  return response;
+  return await answer.json();
 }
 var catalog = null;
 function catalogLimit(providerID, modelID) {

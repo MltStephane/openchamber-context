@@ -102,7 +102,7 @@ test('runtimeLimit returns null without a service file', async () => {
   assert.equal(called, false);
 });
 
-test('runtimeLimit returns null when the server fails, and does not keep the failure', async () => {
+test('runtimeLimit returns null when the server fails', async () => {
   const servicePath = serviceFile();
   const failing: (typeof fetch)[] = [
     async () => {
@@ -111,11 +111,31 @@ test('runtimeLimit returns null when the server fails, and does not keep the fai
     answering({}, 401),
     async () => new Response('not json'),
   ];
-  for (const fetch of failing) {
-    assert.equal(await runtimeLimit('openai', 'gpt-5', '/failing', { servicePath, now: () => 0, fetch }), null);
+  for (const [index, fetch] of failing.entries()) {
+    assert.equal(await runtimeLimit('openai', 'gpt-5', `/failing-${index}`, { servicePath, now: () => 0, fetch }), null);
   }
-  assert.deepEqual(await runtimeLimit('openai', 'gpt-5', '/failing', { servicePath, now: () => 0, fetch: answering(MODELS_RESPONSE) }), {
-    context: 400_000,
-    input: 272_000,
-  });
+});
+
+test('runtimeLimit does not ask a failing server again for ten seconds', async () => {
+  let calls = 0;
+  let now = 0;
+  let fetch: typeof globalThis.fetch = async () => {
+    throw new TypeError('fetch failed');
+  };
+  const access: RuntimeAccess = {
+    servicePath: serviceFile(),
+    now: () => now,
+    fetch: (...args) => {
+      calls += 1;
+      return fetch(...args);
+    },
+  };
+  assert.equal(await runtimeLimit('openai', 'gpt-5', '/unanswered', access), null);
+  now = 9_000;
+  fetch = answering(MODELS_RESPONSE);
+  assert.equal(await runtimeLimit('openai', 'gpt-5', '/unanswered', access), null);
+  assert.equal(calls, 1);
+  now = 11_000;
+  assert.deepEqual(await runtimeLimit('openai', 'gpt-5', '/unanswered', access), { context: 400_000, input: 272_000 });
+  assert.equal(calls, 2);
 });
