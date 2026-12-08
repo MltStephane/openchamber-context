@@ -135,3 +135,12 @@ docs/screenshots/        README screenshots
 ```
 
 </details>
+
+## More OpenChamber extensions
+
+| | |
+|---|---|
+| [**Git Graph**](https://github.com/MltStephane/openchamber-git-graph) | A live, read-only git history graph of the open project, one click from each commit's diff. |
+| [**Ploi**](https://github.com/MltStephane/openchamber-ploi) | Your Ploi servers and sites checked live, with insights per site and one-click fix sessions. |
+| [**Ports**](https://github.com/MltStephane/openchamber-ports) | Every server your agents started, with its port, its project and its session, stopped in one click. |
+| [**Token budget**](https://github.com/MltStephane/openchamber-token-budget) | How many tokens your Claude or Codex subscription quota really holds, in Work Status. |
