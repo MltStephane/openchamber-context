@@ -61,7 +61,10 @@ var KNOWN_LIMITS = {
 };
 function contextLimit(model, catalogLimit) {
   if (catalogLimit && catalogLimit > 0)
-    return catalogLimit;
+    return { tokens: catalogLimit, estimated: false };
+  return { tokens: fallbackLimit(model), estimated: true };
+}
+function fallbackLimit(model) {
   if (!model)
     return DEFAULT_LIMIT;
   const id = model.toLowerCase();
@@ -69,6 +72,86 @@ function contextLimit(model, catalogLimit) {
     return ONE_MILLION;
   const bareId = id.slice(id.lastIndexOf("/") + 1);
   return KNOWN_LIMITS[bareId] ?? DEFAULT_LIMIT;
+}
+
+// service/model-limits.ts
+import { readFileSync as readFileSync2 } from "node:fs";
+import { homedir as homedir2 } from "node:os";
+import { join as join2 } from "node:path";
+var SERVICE_PATH = join2(homedir2(), ".local/state/opencode/service.json");
+var MODELS_CATALOG_PATH = join2(homedir2(), ".cache/opencode/models.json");
+var SERVICE_USER = "opencode";
+var REQUEST_TIMEOUT_MS = 2000;
+var MODELS_TTL_MS = 60000;
+var FAILURE_TTL_MS = 1e4;
+var DEFAULT_ACCESS = { servicePath: SERVICE_PATH, fetch: (...args) => fetch(...args), now: Date.now };
+var positive = (value) => typeof value === "number" && value > 0 ? value : null;
+function toModelLimit(raw) {
+  const limit = { context: positive(raw?.context), input: positive(raw?.input) };
+  return limit.context === null && limit.input === null ? null : limit;
+}
+function compactionWindow(limit) {
+  const context = positive(limit.context);
+  const input = positive(limit.input);
+  if (context !== null && input !== null)
+    return Math.min(input, context);
+  return input ?? context;
+}
+function findModelLimit(response, providerID, modelID) {
+  const models = response?.data;
+  if (!Array.isArray(models))
+    return null;
+  const model = models.find((entry) => entry?.providerID === providerID && entry.id === modelID);
+  return toModelLimit(model?.limit);
+}
+var runtimeModels = new Map;
+var runtimeFailures = new Map;
+async function runtimeLimit(providerID, modelID, directory, access = DEFAULT_ACCESS) {
+  try {
+    return findModelLimit(await readRuntimeModels(directory, access), providerID, modelID);
+  } catch {
+    return null;
+  }
+}
+async function readRuntimeModels(directory, access) {
+  const key = directory ?? "";
+  const cached = runtimeModels.get(key);
+  if (cached && access.now() - cached.readAt < MODELS_TTL_MS)
+    return cached.response;
+  const failure = runtimeFailures.get(key);
+  if (failure && access.now() - failure.failedAt < FAILURE_TTL_MS)
+    throw failure.error;
+  try {
+    const response = await fetchRuntimeModels(directory, access);
+    runtimeModels.set(key, { readAt: access.now(), response });
+    runtimeFailures.delete(key);
+    return response;
+  } catch (error) {
+    runtimeFailures.set(key, { failedAt: access.now(), error });
+    throw error;
+  }
+}
+async function fetchRuntimeModels(directory, access) {
+  const service = JSON.parse(readFileSync2(access.servicePath, "utf8"));
+  if (typeof service.url !== "string" || typeof service.password !== "string")
+    throw new Error("incomplete service file");
+  const query = directory ? `?location[directory]=${encodeURIComponent(directory)}` : "";
+  const answer = await access.fetch(`${service.url}/api/model${query}`, {
+    headers: { Authorization: `Basic ${Buffer.from(`${SERVICE_USER}:${service.password}`).toString("base64")}` },
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+  });
+  if (!answer.ok)
+    throw new Error(`model list answered ${answer.status}`);
+  return await answer.json();
+}
+var catalog = null;
+function catalogLimit(providerID, modelID) {
+  try {
+    catalog ??= JSON.parse(readFileSync2(MODELS_CATALOG_PATH, "utf8"));
+  } catch {
+    return null;
+  }
+  return toModelLimit(catalog[providerID]?.models?.[modelID]?.limit);
 }
 
 // service/breakdown.ts
@@ -82,13 +165,16 @@ var PART_ORDER = ["agent", "instructions", "skills", "mcp", "codemode", "opencha
 var USABLE_PARTS = ["skills", "mcp", "codemode"];
 var estimateTokens = (chars) => Math.ceil(chars / CHARS_PER_TOKEN);
 function buildReport(usage, promptParts, subagents, requestedModel) {
+  if (usage.compactedSinceLastTurn) {
+    return { status: "compacted", source: usage.source };
+  }
   const [first] = usage.turns;
   const last = usage.turns.at(-1);
   if (!first || !last) {
     return { status: "no-turn", source: usage.source };
   }
   const model = usage.model ?? requestedModel;
-  const limit = contextLimit(model, usage.catalogLimit);
+  const { tokens: limit, estimated: limitEstimated } = contextLimit(model, usage.catalogLimit);
   const total = last.context;
   const used = usedNames(usage.toolCalls);
   const systemUsed = clamp(first.context - estimateTokens(usage.firstUserMessageChars), total);
@@ -122,14 +208,15 @@ function buildReport(usage, promptParts, subagents, requestedModel) {
     ...usage.toolCalls.map((call) => ({ label: call.tool, detail: describe(call.input), category: "tools", tokens: estimateTokens(call.outputChars) })),
     ...parts.flatMap((part) => (part.items ?? []).map((item) => ({ label: item.label, ...item.translate ? { translate: item.translate } : {}, detail: "", category: part.id, tokens: item.tokens })))
   ].sort((a, b) => b.tokens - a.tokens).slice(0, TOP_CONTRIBUTORS);
-  const buffer = bufferTokens(usage.compaction, limit);
-  const threshold = limit - buffer;
+  const window = compactionWindow({ context: limit, input: usage.inputLimit }) ?? limit;
+  const threshold = window - bufferTokens(usage.compaction, window);
   const growth = averageGrowth(usage.turns);
   return {
     status: "ok",
     source: usage.source,
     model,
     limit,
+    limitEstimated,
     total,
     output: last.output,
     cacheRead: last.cacheRead,
@@ -141,7 +228,7 @@ function buildReport(usage, promptParts, subagents, requestedModel) {
       { id: "free", tokens: Math.max(0, limit - total) }
     ],
     history: usage.turns.slice(-HISTORY_POINTS).map((turn) => turn.context),
-    compaction: { threshold, buffer, growth },
+    compaction: { threshold, buffer: limit - threshold, growth },
     cache: { lastTurnAt: usage.lastTurnAt, ttlMs: usage.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS, ttlKnown: usage.cacheTtlMs !== null },
     compactionEstimated: usage.source === "claude-code",
     contributors,
@@ -208,8 +295,8 @@ var clamp = (value, max) => Math.max(0, Math.min(value, max));
 
 // service/claude-code.ts
 import { existsSync as existsSync3, readdirSync, readFileSync as readFileSync3 } from "node:fs";
-import { homedir as homedir3 } from "node:os";
-import { join as join3 } from "node:path";
+import { homedir as homedir4 } from "node:os";
+import { join as join4 } from "node:path";
 
 // service/claude-agent.ts
 var CLAUDE_AGENT_PROVIDER = "claude-agent";
@@ -231,11 +318,10 @@ function claudeAgentWindow(db, model) {
 }
 
 // service/opencode.ts
-import { existsSync as existsSync2, readFileSync as readFileSync2 } from "node:fs";
-import { homedir as homedir2 } from "node:os";
-import { join as join2 } from "node:path";
-var DATABASE_PATH = join2(homedir2(), ".local/share/opencode/opencode.db");
-var MODELS_CATALOG_PATH = join2(homedir2(), ".cache/opencode/models.json");
+import { existsSync as existsSync2 } from "node:fs";
+import { homedir as homedir3 } from "node:os";
+import { join as join3 } from "node:path";
+var DATABASE_PATH = join3(homedir3(), ".local/share/opencode/opencode.db");
 
 class OpenCodeUnavailableError extends Error {
 }
@@ -252,12 +338,12 @@ async function readOpenCodeSession(sessionId) {
   if (!db)
     return null;
   try {
-    return readCurrent(db, sessionId) ?? readLegacy(db, sessionId);
+    return await readCurrent(db, sessionId) ?? await readLegacy(db, sessionId);
   } finally {
     db.close();
   }
 }
-function readCurrent(db, sessionId) {
+async function readCurrent(db, sessionId) {
   const rows = db.prepare("SELECT type, data FROM session_message WHERE session_id = ? ORDER BY seq").all(sessionId);
   if (rows.length === 0)
     return null;
@@ -266,12 +352,14 @@ function readCurrent(db, sessionId) {
   let messageChars = emptyMessageChars();
   let firstUserMessageChars = null;
   let last = null;
+  let compactedSinceLastTurn = false;
   for (const row of rows) {
     const data = JSON.parse(row.data);
     if (row.type === "compaction" && data.status === "completed") {
       toolCalls = [];
       messageChars = emptyMessageChars();
       messageChars.text += data.summary?.length ?? 0;
+      compactedSinceLastTurn = true;
       continue;
     }
     if (row.type === "user") {
@@ -305,23 +393,26 @@ function readCurrent(db, sessionId) {
       continue;
     turns.push(turn);
     last = data;
+    compactedSinceLastTurn = false;
   }
   const providerID = last?.model?.providerID ?? null;
   const modelID = last?.model?.id ?? null;
+  const directory = sessionDirectory(db, sessionId);
   return {
     source: "opencode",
     model: modelID ? `${providerID}/${modelID}` : null,
-    catalogLimit: catalogLimit(db, providerID, modelID),
+    ...await usageLimits(db, providerID, modelID, directory),
     turns,
+    compactedSinceLastTurn,
     firstUserMessageChars: firstUserMessageChars ?? 0,
     toolCalls,
     messageChars,
     lastTurnAt: last?.time?.completed ?? last?.time?.created ?? null,
     cacheTtlMs: null,
-    compaction: openCodeCompaction(sessionDirectory(db, sessionId))
+    compaction: openCodeCompaction(directory)
   };
 }
-function readLegacy(db, sessionId) {
+async function readLegacy(db, sessionId) {
   const rows = db.prepare(`SELECT id,
               json_extract(data, '$.role') AS role,
               json_extract(data, '$.tokens') AS tokens,
@@ -366,17 +457,19 @@ function readLegacy(db, sessionId) {
     else
       messageChars[row.role === "user" ? "user" : "text"] += row.chars;
   }
+  const directory = sessionDirectory(db, sessionId);
   return {
     source: "opencode",
     model: last?.modelID ? `${last.providerID}/${last.modelID}` : null,
-    catalogLimit: last ? catalogLimit(db, last.providerID, last.modelID) : null,
+    ...await usageLimits(db, last?.providerID ?? null, last?.modelID ?? null, directory),
     turns,
+    compactedSinceLastTurn: false,
     firstUserMessageChars,
     toolCalls,
     messageChars,
     lastTurnAt: last?.completed ?? null,
     cacheTtlMs: null,
-    compaction: openCodeCompaction(sessionDirectory(db, sessionId))
+    compaction: openCodeCompaction(directory)
   };
 }
 var emptyMessageChars = () => ({ user: 0, notices: 0, text: 0, reasoning: 0, toolCalls: 0 });
@@ -400,24 +493,22 @@ function toTurn(tokens) {
     cacheRead
   };
 }
-var catalog = null;
-function catalogLimit(db, providerID, modelID) {
+async function usageLimits(db, providerID, modelID, directory) {
+  const limit = await modelLimit(db, providerID, modelID, directory);
+  return { catalogLimit: limit?.context ?? limit?.input ?? null, inputLimit: limit?.input ?? null };
+}
+async function modelLimit(db, providerID, modelID, directory) {
   if (!providerID || !modelID)
     return null;
   if (providerID === CLAUDE_AGENT_PROVIDER)
-    return claudeAgentWindow(db, modelID);
-  try {
-    catalog ??= JSON.parse(readFileSync2(MODELS_CATALOG_PATH, "utf8"));
-  } catch {
-    return null;
-  }
-  return catalog[providerID]?.models?.[modelID]?.limit?.context ?? null;
+    return { context: claudeAgentWindow(db, modelID), input: null };
+  return await runtimeLimit(providerID, modelID, directory) ?? catalogLimit(providerID, modelID);
 }
 
 // service/claude-code.ts
-var PROJECTS_PATH = join3(homedir3(), ".claude/projects");
-var SESSIONS_MAP_PATH = join3(homedir3(), ".local/share/opencode-claude/sessions.json");
-var MODELS_CATALOG_PATH2 = join3(homedir3(), ".local/share/opencode-claude/models.json");
+var PROJECTS_PATH = join4(homedir4(), ".claude/projects");
+var SESSIONS_MAP_PATH = join4(homedir4(), ".local/share/opencode-claude/sessions.json");
+var MODELS_CATALOG_PATH2 = join4(homedir4(), ".local/share/opencode-claude/models.json");
 var SYNTHETIC_MODEL = "<synthetic>";
 async function readClaudeCodeSession(sessionId) {
   const db = await openDatabase().catch(() => null);
@@ -501,7 +592,9 @@ function readTranscript(sessionId, db) {
     source: "claude-code",
     model: fullModel,
     catalogLimit: catalogLimit2(fullModel) ?? (fullModel && db ? claudeAgentWindow(db, fullModel) : null),
+    inputLimit: null,
     turns: [...turnsByMessage.values()].filter((turn) => turn.context > 0),
+    compactedSinceLastTurn: false,
     firstUserMessageChars: firstUserMessageChars ?? 0,
     toolCalls,
     messageChars,
@@ -524,12 +617,12 @@ function findTranscript(transcriptId, cwd) {
     return null;
   const fileName = `${transcriptId}.jsonl`;
   if (cwd) {
-    const direct = join3(PROJECTS_PATH, projectFolder(cwd), fileName);
+    const direct = join4(PROJECTS_PATH, projectFolder(cwd), fileName);
     if (existsSync3(direct))
       return direct;
   }
   for (const folder of readdirSync(PROJECTS_PATH)) {
-    const candidate = join3(PROJECTS_PATH, folder, fileName);
+    const candidate = join4(PROJECTS_PATH, folder, fileName);
     if (existsSync3(candidate))
       return candidate;
   }
@@ -572,10 +665,10 @@ function catalogLimit2(model) {
 
 // service/prompt-parts.ts
 import { existsSync as existsSync4, readFileSync as readFileSync4 } from "node:fs";
-import { homedir as homedir4 } from "node:os";
-import { join as join4 } from "node:path";
-var DATABASE_PATH2 = join4(homedir4(), ".local/share/opencode/opencode.db");
-var GLOBAL_AGENT_FOLDERS = ["agents", "agent"].map((folder) => join4(homedir4(), ".config/opencode", folder));
+import { homedir as homedir5 } from "node:os";
+import { join as join5 } from "node:path";
+var DATABASE_PATH2 = join5(homedir5(), ".local/share/opencode/opencode.db");
+var GLOBAL_AGENT_FOLDERS = ["agents", "agent"].map((folder) => join5(homedir5(), ".config/opencode", folder));
 function partOf(key) {
   if (key === "core/skill-guidance")
     return "skills";
@@ -662,7 +755,7 @@ function itemLabel(item) {
     return null;
   const { name, server, path, id } = item;
   const label = [name, server, path, id].find((candidate) => typeof candidate === "string");
-  return typeof label === "string" ? label.replace(homedir4(), "~") : null;
+  return typeof label === "string" ? label.replace(homedir5(), "~") : null;
 }
 function stringChars(value) {
   if (typeof value === "string")
@@ -677,11 +770,11 @@ function agentPromptChars(agent, directory) {
   if (!/^[\w.-]+$/.test(agent))
     return 0;
   const folders = [
-    ...directory ? ["agents", "agent"].map((folder) => join4(directory, ".opencode", folder)) : [],
+    ...directory ? ["agents", "agent"].map((folder) => join5(directory, ".opencode", folder)) : [],
     ...GLOBAL_AGENT_FOLDERS
   ];
   for (const folder of folders) {
-    const file = join4(folder, `${agent}.md`);
+    const file = join5(folder, `${agent}.md`);
     if (!existsSync4(file))
       continue;
     const text = readFileSync4(file, "utf8");

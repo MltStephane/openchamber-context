@@ -16,9 +16,16 @@ const KNOWN_LIMITS: Record<string, number> = {
   'claude-opus-4-7': ONE_MILLION,
 };
 
+/** `estimated` when no source gave the window, so it is only what the model id tells. */
+export type ContextLimit = { tokens: number; estimated: boolean };
+
 /** The catalog's window when a source gives one, else what the model id tells. */
-export function contextLimit(model: string | null, catalogLimit: number | null): number {
-  if (catalogLimit && catalogLimit > 0) return catalogLimit;
+export function contextLimit(model: string | null, catalogLimit: number | null): ContextLimit {
+  if (catalogLimit && catalogLimit > 0) return { tokens: catalogLimit, estimated: false };
+  return { tokens: fallbackLimit(model), estimated: true };
+}
+
+function fallbackLimit(model: string | null): number {
   if (!model) return DEFAULT_LIMIT;
   const id = model.toLowerCase();
   if (id.includes('1m')) return ONE_MILLION;

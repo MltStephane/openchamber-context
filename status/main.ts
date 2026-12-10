@@ -81,6 +81,8 @@ async function load(session: SessionSnapshot, sessionChanged: boolean) {
     renderReport(root, report, state);
   } else if (report.status === 'no-turn') {
     showEmpty(...m.empty.noTurn);
+  } else if (report.status === 'compacted') {
+    showEmpty(...m.empty.compacted);
   } else {
     showEmpty(m.empty.notFound, m.empty.reasons[report.reason] ?? m.empty.reasons.failed);
   }

@@ -124,7 +124,9 @@ function readTranscript(sessionId: string, db: Database | null): SessionUsage | 
     // The link keeps the `[1m]` suffix the transcript drops.
     model: fullModel,
     catalogLimit: catalogLimit(fullModel) ?? (fullModel && db ? claudeAgentWindow(db, fullModel) : null),
+    inputLimit: null,
     turns: [...turnsByMessage.values()].filter((turn) => turn.context > 0),
+    compactedSinceLastTurn: false,
     firstUserMessageChars: firstUserMessageChars ?? 0,
     toolCalls,
     messageChars,

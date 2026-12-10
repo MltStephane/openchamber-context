@@ -7,6 +7,7 @@ export type Messages = {
   item: Record<string, string>;
   group: { prompt: string; conversation: string };
   tokensOf: (used: string, limit: string) => string;
+  limitEstimated: string;
   compaction: {
     at: (threshold: string) => string;
     reached: (threshold: string) => string;
@@ -39,6 +40,7 @@ export type Messages = {
     loading: string;
     noSession: [string, string];
     noTurn: [string, string];
+    compacted: [string, string];
     notFound: string;
     unreachable: string;
     reasons: Record<NotFoundReason, string>;
@@ -73,6 +75,7 @@ const fr: Messages = {
   },
   group: { prompt: 'Prompt', conversation: 'Conversation' },
   tokensOf: (used, limit) => `${used} / ${limit} tokens`,
+  limitEstimated: "Fenêtre du modèle inconnue d'OpenCode : valeur par défaut.",
   compaction: {
     at: (threshold) => `Compaction à ${threshold}`,
     imminent: 'Compaction au prochain appel',
@@ -111,6 +114,7 @@ const fr: Messages = {
     loading: 'Lecture du contexte…',
     noSession: ['Aucune session ouverte', 'Ouvre une session pour voir son contexte.'],
     noTurn: ['Pas encore de réponse', "Le contexte apparaît après la première réponse de l'agent."],
+    compacted: ['Conversation compactée', "Le contexte réapparaît à la prochaine réponse de l'agent."],
     notFound: 'Contexte introuvable',
     unreachable: "Le service Contexte ne répond pas. Vérifie qu'il est approuvé dans Réglages → Extensions.",
     reasons: {
@@ -154,6 +158,7 @@ const en: Messages = {
   },
   group: { prompt: 'Prompt', conversation: 'Conversation' },
   tokensOf: (used, limit) => `${used} / ${limit} tokens`,
+  limitEstimated: 'Model window unknown to OpenCode: default value.',
   compaction: {
     at: (threshold) => `Compaction at ${threshold}`,
     imminent: 'Compaction on the next call',
@@ -192,6 +197,7 @@ const en: Messages = {
     loading: 'Reading the context…',
     noSession: ['No session open', 'Open a session to see its context.'],
     noTurn: ['No reply yet', "The context shows after the agent's first reply."],
+    compacted: ['Conversation compacted', "The context shows again after the agent's next reply."],
     notFound: 'Context not found',
     unreachable: 'The Context service does not answer. Check that it is approved in Settings → Extensions.',
     reasons: {
